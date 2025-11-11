@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="ur">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HireNow - Advanced Job Platform</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Inter Font -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d1117; /* Dark background */
+            color: #ffffff;
+        }
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #1e293b; }
+        ::-webkit-scrollbar-thumb { background: #4f46e5; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #6366f1; }
+        .job-card {
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+        .job-card:hover {
+            background-color: #1e293b;
+        }
+        .job-card.active {
+            background-color: #374151;
+            border-left: 4px solid #4f46e5;
+        }
+        .modal-overlay {
+            background-color: rgba(0, 0, 0, 0.7);
+        }
+    </style>
+</head>
+<body class="min-h-screen">
+
+    <!-- Firebase Imports and Initialization -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Firestore Debug Logging
+        setLogLevel('Debug');
+
+        // Global variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let currentUserId = null;
+        window.firebaseInitialized = false;
+
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase configuration is missing.");
+                showNotification("Error: Firebase configuration missing.", true);
+                return;
+            }
+
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            window.db = db; // Make db accessible globally for Firestore operations
+
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                    console.log("Signed in with custom token.");
+                } else {
+                    await signInAnonymously(auth);
+                    console.log("Signed in anonymously.");
+                }
+            } catch (error) {
+                console.error("Firebase authentication error:", error);
+                showNotification("Login Error: Please try refreshing.", true);
+                // Fallback to anonymous sign-in if custom token fails
+                try {
+                     await signInAnonymously(auth);
+                } catch(e) {
+                    console.error("Anonymous sign-in failed:", e);
+                }
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    currentUserId = user.uid;
+                    document.getElementById('user-email').textContent = user.email || `User ID: ${user.uid.substring(0, 8)}...`;
+                    document.getElementById('user-profile-id').textContent = `User ID: ${user.uid}`; // Show full ID
+                    document.getElementById('profile-user-id').textContent = user.uid; // Update profile section ID
+                    console.log("Auth state changed. User ID:", currentUserId);
+                    window.currentUserId = currentUserId; // Make userId globally accessible
+                    window.firebaseInitialized = true;
+                    // Start listening for user-specific data
+                    setupDataListeners(currentUserId);
+                } else {
+                    currentUserId = null;
+                    window.currentUserId = null;
+                    document.getElementById('user-email').textContent = 'Guest User';
+                    document.getElementById('user-profile-id').textContent = 'Please refresh to login.';
+                    document.getElementById('profile-user-id').textContent = 'Not logged in';
+                    window.firebaseInitialized = true;
+                    console.log("Auth state changed. No user.");
+                }
+            });
+        }
+        
+        // Function to get the private user path in Firestore
+        window.getUserPrivateDocRef = (collectionName, docId) => {
+            if (!currentUserId || !db) return null;
+            // The document ID in the 'saved_jobs' and 'applied_jobs' collections will be the jobId itself.
+            return doc(db, 'artifacts', appId, 'users', currentUserId, collectionName, docId);
+        };
+
+        // Function to get the private user collection path in Firestore
+        window.getUserPrivateCollectionRef = (collectionName) => {
+            if (!currentUserId || !db) return null;
+            return collection(db, 'artifacts', appId, 'users', currentUserId, collectionName);
+        };
+
+        // Global state for user data
+        window.userSavedJobs = {};
+        window.userAppliedJobs = {};
+
+        // Setup real-time listeners for user data
+        function setupDataListeners(userId) {
+            if (!db || !userId) return;
+
+            // 1. Saved Jobs Listener
+            const savedJobsRef = window.getUserPrivateCollectionRef('saved_jobs');
+            onSnapshot(savedJobsRef, (snapshot) => {
+                window.userSavedJobs = {};
+                snapshot.forEach(doc => {
+                    // Use the Firestore document ID (which we set as jobId) as the key
+                    const data = doc.data();
+                    window.userSavedJobs[doc.id] = { id: doc.id, ...data }; // Key is doc.id (which is jobId)
+                });
+                console.log("Saved Jobs Updated:", Object.keys(window.userSavedJobs).length);
+                renderJobList(MOCK_JOBS); // Re-render to update save icons
+                updateSavedJobsUI(); // Update My Jobs count
+            }, (error) => {
+                console.error("Error listening to saved jobs:", error);
+            });
+
+            // 2. Applied Jobs Listener
+            const appliedJobsRef = window.getUserPrivateCollectionRef('applied_jobs');
+            onSnapshot(appliedJobsRef, (snapshot) => {
+                window.userAppliedJobs = {};
+                snapshot.forEach(doc => {
+                    // Use the Firestore document ID (which we set as jobId) as the key
+                    const data = doc.data();
+                    window.userAppliedJobs[doc.id] = { id: doc.id, ...data }; // Key is doc.id (which is jobId)
+                });
+                console.log("Applied Jobs Updated:", Object.keys(window.userAppliedJobs).length);
+                renderJobList(MOCK_JOBS); // Re-render to update apply status
+                updateAppliedJobsUI(); // Update My Jobs count and status
+            }, (error) => {
+                console.error("Error listening to applied jobs:", error);
+            });
+        }
+
+        window.signOutUser = async () => {
+             const auth = getAuth(app);
+             try {
+                await signOut(auth);
+                showNotification("Signed out successfully. Refresh to log back in.", false);
+             } catch(error) {
+                console.error("Sign out error:", error);
+                showNotification("Sign out failed.", true);
+             }
+        };
+
+
+        initializeFirebase();
+    </script>
+    <!-- End Firebase Initialization -->
+
+
+    <!-- Header & Navigation -->
+    <header class="sticky top-0 z-40 bg-[#0d1117] border-b border-gray-800 shadow-xl">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center">
+            <!-- Logo -->
+            <div class="text-3xl font-extrabold text-indigo-400 flex items-center">
+                <i data-lucide="briefcase-business" class="w-7 h-7 mr-2"></i> HireNow
+            </div>
+            
+            <!-- Navigation Links -->
+            <nav class="hidden md:flex items-center space-x-6 text-sm">
+                <a href="#" class="text-gray-400 hover:text-white transition duration-150" onclick="showSection('search')">Jobs Search</a>
+                <a href="#" class="text-gray-400 hover:text-white transition duration-150" onclick="showSection('myjobs')">My Jobs (<span id="my-jobs-count">0</span>)</a>
+                <a href="#" class="text-gray-400 hover:text-white transition duration-150" onclick="showSection('profile')">Profile</a>
+            </nav>
+
+            <!-- User Actions -->
+            <div class="flex items-center space-x-4">
+                <button class="text-gray-400 hover:text-white transition duration-150" onclick="showSection('chat')"><i data-lucide="message-square" class="w-6 h-6"></i></button>
+                <button class="text-gray-400 hover:text-white transition duration-150" onclick="showSection('myjobs')"><i data-lucide="bell" class="w-6 h-6"></i></button>
+                <button class="text-gray-400 hover:text-white transition duration-150" onclick="toggleModal('profile-modal')"><i data-lucide="user" class="w-6 h-6"></i></button>
+                <a href="#" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-lg transition duration-200 text-sm hidden md:block">
+                    Employers / Post Job
+                </a>
+            </div>
+        </div>
+    </header>
+
+    <!-- Modal for User Profile Details -->
+    <div id="profile-modal" class="modal-overlay fixed inset-0 z-50 flex items-center justify-center hidden">
+        <div class="bg-[#161b22] p-8 rounded-xl shadow-2xl w-full max-w-sm border border-gray-700">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4">
+                <h3 class="text-xl font-bold text-indigo-400">My Account</h3>
+                <button onclick="toggleModal('profile-modal')" class="text-gray-400 hover:text-white"><i data-lucide="x" class="w-6 h-6"></i></button>
+            </div>
+            <p class="text-lg font-semibold mb-1" id="user-email">Loading...</p>
+            <p class="text-sm text-gray-500 mb-6" id="user-profile-id">Loading User ID...</p>
+            <div class="space-y-3">
+                <a href="#" class="flex items-center text-gray-300 hover:text-indigo-400" onclick="showSection('profile'); toggleModal('profile-modal');"><i data-lucide="file-text" class="w-5 h-5 mr-3"></i> Profile Details</a>
+                <a href="#" class="flex items-center text-gray-300 hover:text-indigo-400" onclick="showSection('myjobs'); toggleModal('profile-modal');"><i data-lucide="bookmark" class="w-5 h-5 mr-3"></i> My Saved & Applied Jobs</a>
+                <a href="#" class="flex items-center text-gray-300 hover:text-indigo-400"><i data-lucide="settings" class="w-5 h-5 mr-3"></i> Settings</a>
+            </div>
+            <button onclick="window.signOutUser()" class="w-full bg-red-600 hover:bg-red-700 text-white font-semibold py-2 mt-6 rounded-lg transition duration-200">
+                Sign Out
+            </button>
+        </div>
+    </div>
+
+
+    <!-- Main Content Area - All Sections -->
+    <div id="content-container" class="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8">
+
+        <!-- 1. Job Search Section (Default View) -->
+        <section id="search-section" class="app-section">
+            <!-- Search Bar -->
+            <div class="bg-gray-900 border-b border-gray-800 py-6 mb-6 rounded-xl shadow-lg">
+                <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+                    <h1 class="text-xl font-semibold text-gray-300 mb-3">Job Title, Keywords, or Company</h1>
+                    <div class="flex flex-col md:flex-row space-y-3 md:space-y-0 md:space-x-4">
+                        <div class="relative flex-1">
+                            <i data-lucide="search" class="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400"></i>
+                            <input type="text" id="keyword-search" oninput="filterJobs()" placeholder="Job title, keywords, or company..." class="w-full bg-gray-700 border border-gray-600 text-white p-3 pl-10 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" />
+                        </div>
+                        <div class="relative flex-1">
+                            <i data-lucide="map-pin" class="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400"></i>
+                            <input type="text" id="location-search" oninput="filterJobs()" placeholder="City, state, zip code, or 'Remote'" class="w-full bg-gray-700 border border-gray-600 text-white p-3 pl-10 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" />
+                        </div>
+                        <button onclick="filterJobs()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 px-6 rounded-lg transition duration-200 shrink-0">
+                            <i data-lucide="search" class="w-5 h-5 inline mr-2"></i>
+                            Find Jobs
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Job List and Details -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                <!-- Left Column: Job Filters & List -->
+                <div class="lg:col-span-1">
+                    <div class="p-4 bg-[#161b22] rounded-xl shadow-lg mb-6 border border-gray-700">
+                        <h3 class="text-xl font-semibold mb-3 text-indigo-300">Job Categories</h3>
+                        <div class="flex flex-wrap gap-2">
+                            <button class="category-btn bg-indigo-600 text-white px-4 py-2 rounded-full text-sm font-medium" data-category="All" onclick="selectCategory(this, 'All')">All Jobs</button>
+                            <button class="category-btn bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-full text-sm font-medium" data-category="Private" onclick="selectCategory(this, 'Private')">Private Jobs</button>
+                            <button class="category-btn bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-full text-sm font-medium" data-category="Government" onclick="selectCategory(this, 'Government')">Govt. Jobs</button>
+                            <button class="category-btn bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-full text-sm font-medium" data-category="Online" onclick="selectCategory(this, 'Online')">Online/Remote Jobs</button>
+                        </div>
+                    </div>
+
+                    <!-- Job List Container -->
+                    <div id="job-list-container" class="space-y-4 max-h-[70vh] lg:max-h-[80vh] overflow-y-auto">
+                        <p id="loading-message" class="text-center text-gray-500 mt-10">Loading job listings...</p>
+                    </div>
+                    
+                    <p id="no-jobs-message" class="hidden text-center text-yellow-500 mt-10">No jobs found matching your criteria. (Koi job nahi mili)</p>
+                </div>
+
+                <!-- Right Column: Job Details Panel -->
+                <div class="lg:col-span-2 hidden lg:block sticky top-24 h-full">
+                    <div id="job-details-panel" class="bg-[#161b22] rounded-xl shadow-2xl border border-gray-700 h-[80vh] flex flex-col">
+                        <div id="detail-top-content" class="p-6 overflow-y-auto flex-1">
+                            <div class="flex items-center justify-center h-full text-gray-500" id="initial-message-box">
+                                <i data-lucide="mouse-pointer-click" class="w-8 h-8 mr-3"></i>
+                                <span id="initial-message">Select a job from the list to view details.</span>
+                            </div>
+                            
+                            <!-- Job Detail Content (Hidden until job is selected) -->
+                            <div id="job-detail-content" class="hidden">
+                                <div class="border-b border-gray-800 pb-4 mb-4">
+                                    <div class="flex justify-between items-start">
+                                        <h2 id="detail-title" class="text-3xl font-bold text-indigo-300 mb-2"></h2>
+                                        <!-- Save Button (Calls toggleSaveJob directly) -->
+                                        <button id="detail-save-btn" onclick="toggleSaveJob()" class="text-gray-400 hover:text-yellow-400 transition duration-200">
+                                            <i data-lucide="bookmark" class="w-7 h-7"></i>
+                                        </button>
+                                    </div>
+                                    <p id="detail-company-location" class="text-xl text-gray-400"></p>
+                                    <div id="detail-tags" class="mt-2 flex flex-wrap gap-2"></div>
+                                </div>
+                                
+                                <div class="space-y-6">
+                                    <!-- Apply Section -->
+                                    <div class="p-4 bg-indigo-900/30 border border-indigo-600 rounded-lg">
+                                        <p class="text-lg font-semibold text-indigo-200 mb-3" id="apply-section-title">Ready to Apply?</p>
+                                        <!-- Apply Button (Calls applyToJob directly) -->
+                                        <button id="detail-apply-btn" onclick="applyToJob()" class="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-8 rounded-lg shadow-lg transition duration-200 w-full text-xl">
+                                            Apply Now
+                                        </button>
+                                        <p id="apply-status-message" class="mt-3 text-center font-semibold hidden"></p>
+                                    </div>
+                                    
+                                    <!-- Salary and Type -->
+                                    <div class="grid grid-cols-2 gap-4">
+                                        <div class="bg-gray-800 p-4 rounded-lg">
+                                            <p class="text-sm text-gray-400 flex items-center mb-1"><i data-lucide="wallet" class="w-4 h-4 mr-2 text-green-400"></i> Salary</p>
+                                            <p id="detail-salary" class="text-lg font-bold"></p>
+                                        </div>
+                                        <div class="bg-gray-800 p-4 rounded-lg">
+                                            <p class="text-sm text-gray-400 flex items-center mb-1"><i data-lucide="clock" class="w-4 h-4 mr-2 text-blue-400"></i> Job Type</p>
+                                            <p id="detail-type" class="text-lg font-bold"></p>
+                                        </div>
+                                    </div>
+
+                                    <!-- Full Description -->
+                                    <div>
+                                        <h3 class="text-2xl font-semibold mb-3 text-gray-300 border-b border-gray-700 pb-2">Full Job Description (Tafseelat)</h3>
+                                        <div id="detail-description" class="text-gray-300 leading-relaxed space-y-4">
+                                            <!-- Description content goes here -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Tab Bar for Job Details -->
+                        <div id="detail-footer-bar" class="bg-gray-900 p-3 border-t border-gray-700 hidden">
+                            <div class="flex justify-around items-center">
+                                <span class="text-sm text-gray-400 mr-4">Share Job:</span>
+                                <a href="#" onclick="shareJob('whatsapp')" class="text-green-500 hover:text-green-400 flex items-center transition duration-150">
+                                    <i data-lucide="whatsapp" class="w-6 h-6"></i>
+                                </a>
+                                <a href="#" onclick="shareJob('facebook')" class="text-blue-500 hover:text-blue-400 flex items-center transition duration-150">
+                                    <i data-lucide="facebook" class="w-6 h-6"></i>
+                                </a>
+                                <a href="#" onclick="shareJob('instagram')" class="text-pink-500 hover:text-pink-400 flex items-center transition duration-150">
+                                    <i data-lucide="instagram" class="w-6 h-6"></i>
+                                </a>
+                                <!-- Chat button for quick access -->
+                                <button onclick="showSection('chat')" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-full text-sm ml-4">
+                                    <i data-lucide="message-square" class="w-4 h-4 inline mr-1"></i> Chat with Industry
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 2. My Jobs Section -->
+        <section id="myjobs-section" class="app-section hidden">
+            <h1 class="text-3xl font-bold mb-6 text-indigo-400">My Jobs (Saved & Applied)</h1>
+            <div class="bg-[#161b22] p-6 rounded-xl shadow-2xl border border-gray-700">
+                <div class="flex border-b border-gray-700 mb-6">
+                    <button id="tab-saved" onclick="showMyJobsTab('saved')" class="px-4 py-2 text-lg font-semibold border-b-2 border-indigo-400 text-indigo-400">Saved (<span id="saved-count">0</span>)</button>
+                    <button id="tab-applied" onclick="showMyJobsTab('applied')" class="px-4 py-2 text-lg font-semibold text-gray-400 hover:text-white transition duration-150">Applied (<span id="applied-count">0</span>)</button>
+                </div>
+
+                <!-- Saved Jobs List -->
+                <div id="saved-jobs-list" class="space-y-4">
+                    <p id="saved-empty" class="text-gray-500">No saved jobs yet. (Abhi koi jobs save nahi ki)</p>
+                </div>
+
+                <!-- Applied Jobs List -->
+                <div id="applied-jobs-list" class="space-y-4 hidden">
+                    <p id="applied-empty" class="text-gray-500">No jobs applied yet. (Abhi koi jobs apply nahi ki)</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- 3. Profile Section -->
+        <section id="profile-section" class="app-section hidden">
+            <h1 class="text-3xl font-bold mb-6 text-indigo-400">My Profile & Resume Details</h1>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-8">
+                <!-- User Info Card -->
+                <div class="bg-[#161b22] p-6 rounded-xl shadow-2xl border border-gray-700">
+                    <h2 class="text-2xl font-semibold mb-4 text-indigo-300">Personal Information</h2>
+                    <p class="text-gray-400 mb-2">Authenticated User ID: <span id="profile-user-id" class="text-sm font-mono text-gray-500" title="Full User ID is displayed for verification"></span></p>
+                    <div class="space-y-4">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-400 mb-1">Full Name</label>
+                            <input type="text" value="Shahbaz Ali (Demo)" class="w-full bg-gray-700 border border-gray-600 text-white p-2 rounded-lg" />
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-400 mb-1">Contact Email</label>
+                            <input type="email" value="shahbaz02197ali@gmail.com (Demo)" class="w-full bg-gray-700 border border-gray-600 text-white p-2 rounded-lg" readonly />
+                        </div>
+                        <button class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 rounded-lg transition duration-200">
+                            Save Profile
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Skills and Education -->
+                <div class="bg-[#161b22] p-6 rounded-xl shadow-2xl border border-gray-700">
+                    <h2 class="text-2xl font-semibold mb-4 text-indigo-300">Education & Skills</h2>
+                    <div class="space-y-4">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-400 mb-1">Latest Education</label>
+                            <input type="text" value="MS Computer Science (Demo)" class="w-full bg-gray-700 border border-gray-600 text-white p-2 rounded-lg" />
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-400 mb-1">Key Skills (Comma Separated)</label>
+                            <textarea class="w-full bg-gray-700 border border-gray-600 text-white p-2 rounded-lg h-24">React, Node.js, Digital Marketing, Project Management (Demo)</textarea>
+                        </div>
+                        <p class="text-sm text-yellow-400">Note: Your applied jobs will automatically use these details. (Yeh details apply karte waqt istemaal honge)</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 4. Chat Section -->
+        <section id="chat-section" class="app-section hidden">
+            <h1 class="text-3xl font-bold mb-6 text-indigo-400">Industry Chat Box (Mockup)</h1>
+            <div class="bg-[#161b22] p-6 rounded-xl shadow-2xl border border-gray-700 h-[70vh] flex flex-col">
+                <!-- Chat Log -->
+                <div id="chat-log" class="flex-1 overflow-y-auto space-y-4 p-4 bg-gray-800 rounded-lg mb-4">
+                    <!-- Sample Messages -->
+                    <div class="flex justify-start">
+                        <div class="bg-gray-700 p-3 rounded-xl max-w-xs">
+                            <p class="font-semibold text-indigo-300 text-sm mb-1">HR/Recruiter</p>
+                            <p>Welcome to the Industry Chat! How can I help you regarding our job opening?</p>
+                            <span class="text-xs text-gray-400 block text-right mt-1">10:05 AM</span>
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <div class="bg-indigo-600 p-3 rounded-xl max-w-xs">
+                            <p>I have applied for the Senior Marketing Manager post. Can you share the expected joining date?</p>
+                            <span class="text-xs text-indigo-300 block text-right mt-1">10:07 AM</span>
+                        </div>
+                    </div>
+                    <!-- End Sample Messages -->
+                </div>
+                <!-- Chat Input -->
+                <div class="flex space-x-3">
+                    <input type="text" placeholder="Type your message to the industry..." class="flex-1 bg-gray-700 border border-gray-600 text-white p-3 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" />
+                    <button onclick="showNotification('Chat feature is a mockup. Message not sent.', true)" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 px-6 rounded-lg transition duration-200">
+                        Send
+                    </button>
+                </div>
+            </div>
+        </section>
+
+    </div>
+
+
+    <!-- Notification Container (Needed for custom messages) -->
+    <div id="notification-container" class="fixed top-4 right-4 z-50"></div>
+
+
+    <!-- JavaScript Logic -->
+    <script>
+        const MOCK_JOBS = [
+            // Added reviewStatus field for Applied Jobs feature
+            { id: 'job-1', title: 'Senior Marketing Manager', company: 'TechSolutions Inc.', location: 'Karachi, PK', type: 'Full-time', salary: 'Rs 120,000 - 180,000 / month', category: 'Private', description: 'TechSolutions Inc. ko aik tajurbakaar Senior Marketing Manager ki zaroorat hai. Aap brand strategy, digital campaigns, aur team management ke zimmedaar honge. Tajarba: 5 saal.', tags: ['Urgent', 'Private', 'Marketing'] },
+            { id: 'job-2', title: 'Civil Engineer (BPS-17)', company: 'National Infrastructure Authority', location: 'Islamabad, PK', type: 'Government', salary: 'Rs 70,000 - 100,000 / month', category: 'Government', description: 'Federal government ke project ke liye BPS-17 Civil Engineer ki asami khali hai. Candidates ko 3 saal ka relevant experience aur degree lazmi hai. Yeh mulki taraqqi ka hissa banne ka behtareen mauqa hai.', tags: ['New', 'Government', 'Engineering'] },
+            { id: 'job-3', title: 'Remote UI/UX Designer', company: 'Global Freelance Hub', location: 'Remote', type: 'Contract', salary: '$20 - $35 / hour', category: 'Online', description: 'Humain aik talented UI/UX Designer chahiye jo mukhtalif international clients ke liye projects handle kar sake. Mukammal remote kaam. Portfolio dikhana zaroori hai.', tags: ['Online', 'Remote', 'Design'] },
+            { id: 'job-4', title: 'Social Media Executive', company: 'The Art Store', location: 'Lahore, PK', type: 'Full-time', salary: 'Rs 65,000 - 120,000 / month', category: 'Private', description: 'The Art Store ko social media platforms manage karne ke liye energetic executive ki talaash hai. Creative content creation aur engagement strategies par focus ho.', tags: ['Private', 'Marketing'] },
+            { id: 'job-5', title: 'Data Entry Operator', company: 'E-Comm Services', location: 'Remote', type: 'Part-time', salary: 'Rs 30,000 - 50,000 / month', category: 'Online', description: 'Ghar baithe Data Entry ka kaam karein. Simple copy-paste aur spreadsheet management shamil hai. Achi typing speed aur MS Office ki familiarity zaroori hai.', tags: ['Online', 'Part-time', 'No Experience'] },
+            { id: 'job-6', title: 'Lecturer in Computer Science', company: 'Provincial Education Dept.', location: 'Peshawar, PK', type: 'Government', salary: 'Rs 80,000 - 150,000 / month', category: 'Government', description: 'Degree college mein Computer Science ke mazmoon par lecture dene ke liye qualified individuals darkaar hain. Minimum qualification: Master’s Degree. Application deadline jald hai.', tags: ['Government', 'Education'] },
+            { id: 'job-7', title: 'Customer Support Representative', company: 'Telco Global', location: 'Karachi, PK', type: 'Full-time', salary: 'Rs 40,000 - 60,000 / month', category: 'Private', description: 'Customer support ke liye energetic staff chahiye. Shifts 24/7 available hain. Excellent communication skills zaroori.', tags: ['Private', 'Customer Service'] },
+            { id: 'job-8', title: 'Full Stack Developer (MERN)', company: 'Innovate Solutions', location: 'Remote', type: 'Full-time', salary: 'Rs 200,000 - 350,000 / month', category: 'Online', description: 'MERN Stack mein 3+ saal ke tajarbe wale developers chahiye. Long-term remote contract. Apni availability aur previous work samples bhejein.', tags: ['Online', 'Remote', 'Technology'] },
+        ];
+
+        let currentActiveJobId = null;
+        let currentFilter = 'All';
+
+        document.addEventListener('DOMContentLoaded', () => {
+            lucide.createIcons();
+            // Wait for Firebase to initialize before rendering the list
+            const checkFirebase = setInterval(() => {
+                if (window.firebaseInitialized) {
+                    clearInterval(checkFirebase);
+                    document.getElementById('profile-user-id').textContent = window.currentUserId || 'Not available';
+                    renderJobList(MOCK_JOBS);
+                    document.getElementById('loading-message').classList.add('hidden');
+                    updateSavedJobsUI(); // Initial UI update
+                    updateAppliedJobsUI();
+                }
+            }, 100);
+            showSection('search'); // Ensure search is the default view
+        });
+        
+        // --- UI / Navigation Functions ---
+
+        window.showSection = (sectionId) => {
+            document.querySelectorAll('.app-section').forEach(section => {
+                section.classList.add('hidden');
+            });
+            document.getElementById(`${sectionId}-section`).classList.remove('hidden');
+
+            // Update active state in navigation
+            document.querySelectorAll('nav a').forEach(a => {
+                a.classList.remove('text-white', 'border-b-2', 'border-indigo-400');
+                a.classList.add('text-gray-400');
+            });
+            const activeLink = document.querySelector(`nav a[onclick*="${sectionId}"]`);
+            if (activeLink) {
+                activeLink.classList.remove('text-gray-400');
+                activeLink.classList.add('text-white');
+                // Only add border for search and myjobs for visual emphasis
+                if (sectionId === 'search' || sectionId === 'myjobs') {
+                    activeLink.classList.add('border-b-2', 'border-indigo-400');
+                }
+            }
+        };
+
+        window.toggleModal = (modalId) => {
+            const modal = document.getElementById(modalId);
+            modal.classList.toggle('hidden');
+        };
+
+        window.showNotification = function(message, isError = false) {
+            const container = document.getElementById('notification-container');
+            const notification = document.createElement('div');
+            // FIX: Using UUID for unique ID (not strictly necessary but good practice)
+            notification.id = 'notif-' + Math.random().toString(36).substr(2, 9); 
+            notification.className = `text-white px-4 py-2 rounded-lg shadow-lg mb-2 transition-opacity duration-300 ${isError ? 'bg-red-600' : 'bg-green-600'}`;
+            notification.textContent = message;
+            container.appendChild(notification);
+
+            setTimeout(() => {
+                // Ensure element exists before manipulating
+                const currentNotif = document.getElementById(notification.id);
+                if (currentNotif) {
+                   currentNotif.classList.add('opacity-0');
+                   currentNotif.addEventListener('transitionend', () => currentNotif.remove());
+                }
+            }, 5000);
+        };
+
+
+        // --- Firestore / Data Management Functions (FIXED LOGIC) ---
+
+        // Helper function for toggling save/unsave
+        const performToggleSave = async (jobId) => {
+            if (!window.currentUserId) {
+                showNotification("Please login to save jobs. (Jobs save karne ke liye login karein)", true);
+                return;
+            }
+
+            const isSaved = !!window.userSavedJobs[jobId];
+            // Document ID is the jobId
+            const jobDocRef = window.getUserPrivateDocRef('saved_jobs', jobId); 
+
+            try {
+                if (isSaved) {
+                    // Unsave
+                    await deleteDoc(jobDocRef);
+                    showNotification("Job unsaved. (Job list se hata di gayi)", false);
+                } else {
+                    // Save
+                    const jobDetails = MOCK_JOBS.find(j => j.id === jobId);
+                    if (!jobDetails) return;
+
+                    await setDoc(jobDocRef, { 
+                        jobId: jobId, // Storing jobId redundantly but useful for queries
+                        title: jobDetails.title,
+                        company: jobDetails.company,
+                        location: jobDetails.location,
+                        savedAt: new Date().toISOString() 
+                    });
+                    showNotification("Job saved successfully! (Job save ho gayi)", false);
+                }
+                // onSnapshot listener handles UI update
+            } catch (error) {
+                console.error("Error toggling save job:", error);
+                showNotification("Error saving/unsaving job. Check console.", true);
+            }
+        };
+        
+        // Save button in Job Details panel
+        window.toggleSaveJob = () => {
+             if (currentActiveJobId) {
+                performToggleSave(currentActiveJobId);
+             } else {
+                showNotification("Please select a job first. (Pehle aik job chunein)", true);
+             }
+        };
+
+        // Save button from Job List card
+        window.toggleSaveJobFromList = (jobId) => {
+             performToggleSave(jobId);
+        };
+
+        window.applyToJob = async () => {
+            if (!window.currentUserId) {
+                showNotification("Please login to apply for jobs. (Jobs apply karne ke liye login karein)", true);
+                return;
+            }
+            if (!currentActiveJobId) {
+                 showNotification("Please select a job first. (Pehle aik job chunein)", true);
+                 return;
+            }
+
+            const jobId = currentActiveJobId;
+            const isApplied = !!window.userAppliedJobs[jobId];
+            if (isApplied) {
+                showNotification("You have already applied for this job. (Aap pehle hi apply kar chuke hain)", true);
+                return;
+            }
+
+            // Document ID is the jobId
+            const jobDocRef = window.getUserPrivateDocRef('applied_jobs', jobId); 
+            const jobDetails = MOCK_JOBS.find(j => j.id === jobId);
+
+            try {
+                // Use setDoc with the jobId as the document ID for idempotent operations
+                await setDoc(jobDocRef, { 
+                    jobId: jobId,
+                    title: jobDetails.title,
+                    company: jobDetails.company,
+                    location: jobDetails.location,
+                    appliedAt: new Date().toISOString(),
+                    // Initial Status
+                    reviewStatus: 'Applied', 
+                    lastUpdate: new Date().toISOString()
+                });
+                showNotification(`Applied successfully for ${jobDetails.title}! (Aapki application bhej di gayi hai!)`, false);
+                // onSnapshot listener will handle the UI update
+            } catch (error) {
+                console.error("Error applying to job:", error);
+                showNotification("Error applying to job. Check console.", true);
+            }
+        };
+
+
+        // --- Job List Rendering and Filtering ---
+
+        const tagColors = { 
+            'Urgent': 'bg-red-900/50 text-red-300', 
+            'Private': 'bg-indigo-900/50 text-indigo-300', 
+            'Marketing': 'bg-purple-900/50 text-purple-300',
+            'New': 'bg-green-900/50 text-green-300',
+            'Government': 'bg-blue-900/50 text-blue-300',
+            'Engineering': 'bg-cyan-900/50 text-cyan-300',
+            'Online': 'bg-yellow-900/50 text-yellow-300',
+            'Remote': 'bg-teal-900/50 text-teal-300',
+            'Design': 'bg-pink-900/50 text-pink-300',
+            'Part-time': 'bg-orange-900/50 text-orange-300',
+            'No Experience': 'bg-gray-500/50 text-gray-300',
+            'Education': 'bg-emerald-900/50 text-emerald-300',
+            'Customer Service': 'bg-lime-900/50 text-lime-300',
+            'Technology': 'bg-violet-900/50 text-violet-300',
+        };
+
+        function getJobCardHtml(job) {
+            const isSaved = !!window.userSavedJobs[job.id]; // Check using job.id as key
+            const isApplied = !!window.userAppliedJobs[job.id]; // Check using job.id as key
+            const saveIconColor = isSaved ? 'text-yellow-400 fill-yellow-400' : 'text-gray-400';
+            
+            let statusTag = '';
+            if (isApplied) {
+                const status = window.userAppliedJobs[job.id].reviewStatus;
+                let statusBg = 'bg-blue-900/50 text-blue-300';
+                if (status === 'Interview') statusBg = 'bg-yellow-900/50 text-yellow-300';
+                if (status === 'Hired') statusBg = 'bg-green-900/50 text-green-300';
+                if (status === 'Rejected') statusBg = 'bg-red-900/50 text-red-300';
+                statusTag = `<span class="text-xs font-medium px-2 py-0.5 rounded-full ${statusBg} ml-2">Status: ${status}</span>`;
+            }
+
+            const jobTags = job.tags.map(tag => `<span class="text-xs font-medium px-2 py-0.5 rounded-full ${tagColors[tag] || 'bg-gray-700 text-gray-300'}">${tag}</span>`).join('');
+
+            return `
+                <div id="job-${job.id}" class="job-card bg-[#161b22] p-4 rounded-xl shadow-md border-b border-gray-700 relative ${currentActiveJobId === job.id ? 'active' : ''}" onclick="showJobDetails('${job.id}', this)">
+                    <div class="flex justify-between items-start">
+                        <h3 class="text-lg font-bold text-white">${job.title}</h3>
+                        <!-- Bookmark button directly on card -->
+                        <button class="flex-shrink-0 text-gray-400 hover:text-yellow-400 transition duration-200" onclick="event.stopPropagation(); toggleSaveJobFromList('${job.id}')">
+                           <i data-lucide="bookmark" class="w-5 h-5 ${saveIconColor}" id="save-icon-${job.id}"></i>
+                        </button>
+                    </div>
+                    <p class="text-sm text-gray-400">${job.company} - ${job.location}</p>
+                    <p class="text-md font-semibold text-green-400 mt-1">${job.salary}</p>
+                    <div class="mt-2 flex flex-wrap gap-2 items-center">
+                       ${jobTags}
+                       ${statusTag}
+                    </div>
+                </div>
+            `;
+        }
+        
+
+        function renderJobList(jobs) {
+            const container = document.getElementById('job-list-container');
+            const noJobs = document.getElementById('no-jobs-message');
+
+            if (jobs.length === 0) {
+                container.innerHTML = '';
+                noJobs.classList.remove('hidden');
+                document.getElementById('job-detail-content').classList.add('hidden');
+                document.getElementById('initial-message-box').classList.remove('hidden');
+                document.getElementById('detail-footer-bar').classList.add('hidden');
+                return;
+            }
+
+            noJobs.classList.add('hidden');
+            // FIX: Re-render list with updated save/apply status
+            container.innerHTML = jobs.map(getJobCardHtml).join('');
+            
+            // Re-select the currently active job if it's still in the list, otherwise select the first one.
+            let jobToSelect = jobs.find(j => j.id === currentActiveJobId);
+            if (!jobToSelect && jobs.length > 0) {
+                jobToSelect = jobs[0];
+            }
+
+            if (jobToSelect) {
+                const jobElement = document.getElementById(`job-${jobToSelect.id}`);
+                if (jobElement) {
+                    showJobDetails(jobToSelect.id, jobElement, false); // Don't scroll to top on re-render
+                }
+            } else {
+                currentActiveJobId = null;
+                document.getElementById('job-detail-content').classList.add('hidden');
+                document.getElementById('initial-message-box').classList.remove('hidden');
+                document.getElementById('detail-footer-bar').classList.add('hidden');
+            }
+
+            lucide.createIcons();
+        }
+
+        window.showJobDetails = (jobId, element, scrollToTop = true) => {
+            const job = MOCK_JOBS.find(j => j.id === jobId);
+            if (!job) return;
+
+            currentActiveJobId = jobId; // Ensure the global ID is set
+
+            // Update active state in list
+            document.querySelectorAll('.job-card').forEach(card => card.classList.remove('active'));
+            if(element) element.classList.add('active');
+            
+            // Show details panel
+            document.getElementById('initial-message-box').classList.add('hidden');
+            document.getElementById('job-detail-content').classList.remove('hidden');
+            document.getElementById('detail-footer-bar').classList.remove('hidden');
+
+            // Populate details
+            document.getElementById('detail-title').textContent = job.title;
+            document.getElementById('detail-company-location').textContent = `${job.company} - ${job.location}`;
+            document.getElementById('detail-salary').textContent = job.salary;
+            document.getElementById('detail-type').textContent = job.type;
+            
+            document.getElementById('detail-description').innerHTML = job.description.split('. ').map(p => p.trim()).filter(p => p.length > 0).map(p => `<p>${p}.</p>`).join('');
+
+            // Tags
+            const detailTagsContainer = document.getElementById('detail-tags');
+            detailTagsContainer.innerHTML = '';
+            job.tags.forEach(tag => {
+                const tagElement = document.createElement('span');
+                // Use a standard color for consistency in detail view
+                tagElement.className = 'bg-gray-700 text-gray-300 text-xs font-medium px-3 py-1 rounded-full'; 
+                tagElement.textContent = tag;
+                detailTagsContainer.appendChild(tagElement);
+            });
+
+            // Update Save Button State (Using job.id)
+            const isSaved = !!window.userSavedJobs[jobId];
+            const saveIcon = document.querySelector('#detail-save-btn i');
+            if (saveIcon) {
+                saveIcon.classList.toggle('fill-yellow-400', isSaved);
+                saveIcon.classList.toggle('text-yellow-400', isSaved);
+                saveIcon.classList.toggle('text-gray-400', !isSaved);
+            }
+
+            // Update Apply Button State (Using job.id)
+            const isApplied = !!window.userAppliedJobs[jobId];
+            const applyBtn = document.getElementById('detail-apply-btn');
+            const applyStatusMsg = document.getElementById('apply-status-message');
+            const applySectionTitle = document.getElementById('apply-section-title');
+
+            if (isApplied) {
+                const status = window.userAppliedJobs[jobId].reviewStatus;
+                applyBtn.disabled = true;
+                applyBtn.textContent = 'Already Applied';
+                applyBtn.classList.remove('bg-green-600', 'hover:bg-green-700');
+                applyBtn.classList.add('bg-gray-500', 'cursor-not-allowed');
+
+                applySectionTitle.textContent = 'Application Status:';
+                applyStatusMsg.classList.remove('hidden');
+                
+                let statusColor = 'text-yellow-400';
+                if (status === 'Interview') statusColor = 'text-blue-400';
+                if (status === 'Hired') statusColor = 'text-green-400';
+                if (status === 'Rejected') statusColor = 'text-red-400';
+                
+                applyStatusMsg.textContent = status;
+                applyStatusMsg.className = `mt-3 text-center font-semibold ${statusColor}`;
+
+            } else {
+                applyBtn.disabled = false;
+                applyBtn.textContent = 'Apply Now';
+                applyBtn.classList.add('bg-green-600', 'hover:bg-green-700');
+                applyBtn.classList.remove('bg-gray-500', 'cursor-not-allowed');
+                applySectionTitle.textContent = 'Ready to Apply?';
+                applyStatusMsg.classList.add('hidden');
+            }
+
+
+            lucide.createIcons();
+            
+            // Scroll details panel to top
+            if (scrollToTop) {
+                document.getElementById('detail-top-content').scrollTo({ top: 0, behavior: 'smooth' }); // Use detail-top-content ID
+            }
+        };
+
+        window.selectCategory = (button, category) => {
+            document.querySelectorAll('.category-btn').forEach(btn => {
+                btn.classList.remove('bg-indigo-600', 'hover:bg-indigo-700');
+                btn.classList.add('bg-gray-700', 'hover:bg-gray-600');
+            });
+
+            button.classList.remove('bg-gray-700', 'hover:bg-gray-600');
+            button.classList.add('bg-indigo-600', 'hover:bg-indigo-700');
+
+            currentFilter = category;
+            filterJobs();
+        };
+
+        window.filterJobs = () => {
+            const keyword = document.getElementById('keyword-search').value.toLowerCase();
+            const location = document.getElementById('location-search').value.toLowerCase();
+
+            const filteredJobs = MOCK_JOBS.filter(job => {
+                const matchesCategory = currentFilter === 'All' || job.category === currentFilter;
+                
+                const matchesKeyword = !keyword || 
+                                     job.title.toLowerCase().includes(keyword) || 
+                                     job.company.toLowerCase().includes(keyword) ||
+                                     job.description.toLowerCase().includes(keyword);
+
+                const matchesLocation = !location || job.location.toLowerCase().includes(location);
+
+                return matchesCategory && matchesKeyword && matchesLocation;
+            });
+
+            renderJobList(filteredJobs);
+        };
+        
+        // --- My Jobs Section Functions ---
+
+        function updateSavedJobsUI() {
+            const savedJobs = Object.values(window.userSavedJobs);
+            document.getElementById('saved-count').textContent = savedJobs.length;
+            document.getElementById('my-jobs-count').textContent = savedJobs.length + Object.keys(window.userAppliedJobs).length;
+            
+            const container = document.getElementById('saved-jobs-list');
+            
+            if (savedJobs.length === 0) {
+                // FIX: Ensure no duplicate 'empty' message is rendered
+                if (!document.getElementById('saved-empty')) {
+                   container.innerHTML = '<p id="saved-empty" class="text-gray-500">No saved jobs yet. (Abhi koi jobs save nahi ki)</p>';
+                }
+                return;
+            }
+
+            container.innerHTML = savedJobs.map(savedJob => {
+                const job = MOCK_JOBS.find(j => j.id === savedJob.id); // Use savedJob.id (which is jobId)
+                if (!job) return '';
+                return `
+                    <div class="flex justify-between items-center bg-gray-800 p-4 rounded-lg border-l-4 border-yellow-500">
+                        <div>
+                            <h4 class="text-lg font-bold text-white">${job.title}</h4>
+                            <p class="text-sm text-gray-400">${job.company} - ${job.location}</p>
+                            <p class="text-xs text-gray-500 mt-1">Saved on: ${new Date(savedJob.savedAt).toLocaleDateString()}</p>
+                        </div>
+                        <div class="flex space-x-2">
+                            <button onclick="showSection('search'); showJobDetails('${job.id}', document.getElementById('job-${job.id}'), true)" class="text-indigo-400 hover:text-indigo-300 font-semibold text-sm">View Details</button>
+                            <button onclick="toggleSaveJobFromList('${job.id}')" class="text-red-400 hover:text-red-300 text-sm"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            lucide.createIcons();
+        }
+
+        function updateAppliedJobsUI() {
+            const appliedJobs = Object.values(window.userAppliedJobs);
+            document.getElementById('applied-count').textContent = appliedJobs.length;
+            document.getElementById('my-jobs-count').textContent = Object.keys(window.userSavedJobs).length + appliedJobs.length;
+
+            const container = document.getElementById('applied-jobs-list');
+            
+            if (appliedJobs.length === 0) {
+                // FIX: Ensure no duplicate 'empty' message is rendered
+                if (!document.getElementById('applied-empty')) {
+                    container.innerHTML = '<p id="applied-empty" class="text-gray-500">No jobs applied yet. (Abhi koi jobs apply nahi ki)</p>';
+                }
+                return;
+            }
+
+            container.innerHTML = appliedJobs.map(appliedJob => {
+                const job = MOCK_JOBS.find(j => j.id === appliedJob.id); // Use appliedJob.id (which is jobId)
+                if (!job) return '';
+                
+                let statusColor = 'bg-blue-900/50 text-blue-300';
+                if (appliedJob.reviewStatus === 'Interview') statusColor = 'bg-yellow-900/50 text-yellow-300';
+                if (appliedJob.reviewStatus === 'Hired') statusColor = 'bg-green-900/50 text-green-300';
+                if (appliedJob.reviewStatus === 'Rejected') statusColor = 'bg-red-900/50 text-red-300';
+
+                return `
+                    <div class="flex justify-between items-center bg-gray-800 p-4 rounded-lg border-l-4 border-blue-500">
+                        <div>
+                            <h4 class="text-lg font-bold text-white">${job.title}</h4>
+                            <p class="text-sm text-gray-400">${job.company} - ${job.location}</p>
+                            <p class="text-xs text-gray-500 mt-1">Applied on: ${new Date(appliedJob.appliedAt).toLocaleDateString()}</p>
+                        </div>
+                        <div class="text-right">
+                             <span class="px-3 py-1 text-sm font-semibold rounded-full ${statusColor}">${appliedJob.reviewStatus}</span>
+                             <p class="text-xs text-gray-500 mt-1">Last Update: ${new Date(appliedJob.lastUpdate).toLocaleDateString()}</p>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        window.showMyJobsTab = (tab) => {
+            document.getElementById('saved-jobs-list').classList.add('hidden');
+            document.getElementById('applied-jobs-list').classList.add('hidden');
+            
+            // Remove active styles from both buttons
+            document.getElementById('tab-saved').classList.remove('border-indigo-400', 'text-indigo-400');
+            document.getElementById('tab-applied').classList.remove('border-indigo-400', 'text-indigo-400');
+            document.getElementById('tab-saved').classList.add('text-gray-400');
+            document.getElementById('tab-applied').classList.add('text-gray-400');
+
+            // Add active styles to the selected button
+            document.getElementById(`${tab}-jobs-list`).classList.remove('hidden');
+            document.getElementById(`tab-${tab}`).classList.add('border-b-2', 'border-indigo-400', 'text-indigo-400');
+            document.getElementById(`tab-${tab}`).classList.remove('text-gray-400');
+            
+            // Ensure data is up to date when switching tabs (though onSnapshot should handle this)
+            if (tab === 'saved') updateSavedJobsUI();
+            if (tab === 'applied') updateAppliedJobsUI();
+        };
+        
+        // Default to showing saved jobs tab on initial load
+        showMyJobsTab('saved');
+
+
+        // --- Sharing Function ---
+
+        window.shareJob = (platform) => {
+            const job = MOCK_JOBS.find(j => j.id === currentActiveJobId);
+            if (!job) {
+                showNotification("Select a job to share. (Share karne ke liye job chunein)", true);
+                return;
+            }
+
+            const shareText = `*HireNow Job Alert!* ??\n\nJob Title: ${job.title}\nCompany: ${job.company}\nLocation: ${job.location}\nSalary: ${job.salary}\n\nApply on HireNow today!`;
+            const shareUrl = "https://hirenow.example.com/job/" + job.id; // Mock URL
+
+            let url = '';
+            switch (platform) {
+                case 'whatsapp':
+                    url = `https://wa.me/?text=${encodeURIComponent(shareText + "\n" + shareUrl)}`;
+                    break;
+                case 'facebook':
+                    // Facebook share link (requires app ID in real scenario, this is a general link)
+                    url = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(shareUrl)}&quote=${encodeURIComponent(shareText)}`;
+                    break;
+                case 'instagram':
+                    // Instagram sharing is complex (requires native app). We use a generic message.
+                    // Copy to clipboard is a better approach here
+                    navigator.clipboard.writeText(shareText + "\n" + shareUrl).then(() => {
+                        showNotification("Instagram sharing is usually done through the app. Job details copied to clipboard!", false);
+                    }).catch(err => {
+                        showNotification("Could not copy text to clipboard.", true);
+                    });
+                    return;
+                default:
+                    return;
+            }
+            
+            // Open the share dialog/app
+            window.open(url, '_blank');
+        };
+
+    </script>
+
+</body>
+</html>
